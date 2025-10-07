@@ -1,0 +1,128 @@
+-- ServerScriptService/NoclipServer.lua
+-- Server xử lý collision groups, duy trì trạng thái noclip của player
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local PhysicsService = game:GetService("PhysicsService")
+local Players = game:GetService("Players")
+
+local EVENT_NAME = "NoclipToggleEvent"
+local event = ReplicatedStorage:WaitForChild(EVENT_NAME)
+
+-- Cấu hình
+local allowAllPlayers = true     -- true = mọi người trong place có thể dùng; false = chỉ whitelist
+local allowedUserIds = {         -- nếu allowAllPlayers = false, thêm UserId vào đây
+    -- [12345678] = true,
+}
+
+local NOCLIP_GROUP = "NoClip"
+local WALLS_GROUP = "Walls"       -- gán map của bạn cho group này nếu muốn
+local DEFAULT_GROUP = "Default"
+
+-- Tạo collision groups nếu chưa có
+local function ensureCollisionGroups()
+    pcall(function()
+        -- create if not exist
+        local groups = PhysicsService:GetCollisionGroups()
+        local found = {}
+        for _, g in ipairs(groups) do found[g.name] = true end
+
+        if not found[NOCLIP_GROUP] then
+            PhysicsService:CreateCollisionGroup(NOCLIP_GROUP)
+        end
+        if not found[WALLS_GROUP] then
+            PhysicsService:CreateCollisionGroup(WALLS_GROUP)
+        end
+        -- ensure relationships: NoClip không va chạm Walls (cho xuyên tường)
+        PhysicsService:CollisionGroupSetCollidable(NOCLIP_GROUP, WALLS_GROUP, false)
+        -- Giữ NoClip collidable với Default (để sàn vẫn chạm) -- chỉnh nếu cần
+        PhysicsService:CollisionGroupSetCollidable(NOCLIP_GROUP, DEFAULT_GROUP, true)
+    end)
+end
+
+ensureCollisionGroups()
+
+-- lưu trạng thái noclip cho players: player.UserId -> boolean
+local noclipState = {}
+
+local function isAllowed(player)
+    if allowAllPlayers then return true end
+    return allowedUserIds[player.UserId] == true
+end
+
+-- set collision group cho từng BasePart trong character
+local function setCharacterCollisionGroup(character, groupName)
+    if not character then return end
+    for _, part in ipairs(character:GetDescendants()) do
+        if part:IsA("BasePart") then
+            pcall(function()
+                PhysicsService:SetPartCollisionGroup(part, groupName)
+            end)
+        end
+    end
+end
+
+-- khi có part mới (ví dụ accessory spawn) gán luôn
+local function bindDescendantAdded(character, groupName)
+    character.DescendantAdded:Connect(function(desc)
+        if desc:IsA("BasePart") then
+            pcall(function()
+                PhysicsService:SetPartCollisionGroup(desc, groupName)
+            end)
+        end
+    end)
+end
+
+-- Bật/tắt noclip server-side cho 1 player
+local function setNoclipForPlayerServer(player, enabled)
+    noclipState[player.UserId] = enabled and true or false
+    local char = player.Character
+    if not char then return end
+    if enabled then
+        setCharacterCollisionGroup(char, NOCLIP_GROUP)
+        bindDescendantAdded(char, NOCLIP_GROUP)
+    else
+        setCharacterCollisionGroup(char, DEFAULT_GROUP)
+        bindDescendantAdded(char, DEFAULT_GROUP) -- vẫn bind để gán parts mới về default
+    end
+    -- đảm bảo humanoid không bị PlatformStand
+    local humanoid = char:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        humanoid.PlatformStand = false
+    end
+end
+
+-- Xử lý client request
+event.OnServerEvent:Connect(function(player, enable)
+    if not isAllowed(player) then
+        warn(("Player %s attempted noclip but not allowed."):format(player.Name))
+        return
+    end
+    enable = not not enable
+    setNoclipForPlayerServer(player, enable)
+end)
+
+-- Khi player spawn lại, nếu trước đó họ bật noclip, áp dụng lại
+Players.PlayerAdded:Connect(function(player)
+    player.CharacterAdded:Connect(function(char)
+        -- đợi một tí cho parts spawn (non-blocking)
+        wait(0.1)
+        if noclipState[player.UserId] then
+            setNoclipForPlayerServer(player, true)
+        else
+            -- đảm bảo default
+            setCharacterCollisionGroup(char, DEFAULT_GROUP)
+            bindDescendantAdded(char, DEFAULT_GROUP)
+            -- và bật CanCollide true để phòng trường hợp
+            for _, p in ipairs(char:GetDescendants()) do
+                if p:IsA("BasePart") then
+                    p.CanCollide = true
+                end
+            end
+        end
+    end)
+end)
+
+-- nếu server restart, giữ noclipState trống (bạn có thể lưu persistent nếu cần)
+Players.PlayerRemoving:Connect(function(player)
+    noclipState[player.UserId] = nil
+end)
